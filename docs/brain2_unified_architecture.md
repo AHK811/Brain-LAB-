@@ -59,11 +59,15 @@ Do not change the active native 640M spec until the Colab fit probe and baseline
 
 For the native model, `--trainable-prefix` and `--freeze-prefix` support selective unfreezing. For an external base, use a separate QLoRA/LoRA/DoRA path; start at rank 32 and compare ranks 16/32/64, selecting target modules from the pinned model architecture. Keep embeddings and LM head frozen initially. Do not assume rank 128/256 matches full fine-tuning. Four-bit weights do not guarantee a T4 fit: activations, attention/KV cache, model-specific kernels, quantization metadata and optimizer states must be measured. Brain-1 width 512 and native Brain-2 width 1,024 remain tensor-shape incompatible; use behavioral distillation or SFT rather than pretending to merge their checkpoints.
 
+## 2A. Dense capacity targets
+
+The active 637.7M MoE model is unchanged. A 32-head variant changes head partitioning without increasing model width. Separate 30B and 70B dense target configurations are recorded under `spec/experiments`; both use `n_experts=1`, wider hidden states, more layers and 128-dimensional GQA heads. They are target specs only, not trained weights or T4-compatible models. See [brain2_dense_backbone_and_computer_control.md](brain2_dense_backbone_and_computer_control.md).
+
 ## 3. Tool protocol and runtime
 
 Tool calls use the existing constrained structure:
 `{"name":"registered_tool","arguments":{...}}`
-The decoder grammar is derived from closed JSON schemas. The runtime only dispatches named, registered callbacks. New repository tools provide list/read/search, git status/diff, write-file and pytest operations.
+The decoder grammar is derived from closed JSON schemas. The runtime only dispatches named, registered callbacks. Repository tools provide bounded batch reads (`repo_read_files`) and approved multi-file replacements (`repo_apply_file_batch`) in addition to list/search, Git status/diff, single-file write and pytest operations. Both batch operations remain workspace-confined and size-limited.
 
 Safety boundaries:
 - Workspace-root path confinement; reject absolute paths, parent traversal, and symlinks.
@@ -193,6 +197,8 @@ Keep training validation, development tuning, and final test sets source-disjoin
 **P1:** finish CI; add an external Transformers/PEFT backend without changing native checkpoint formats; pin and smoke-test Qwen3.5-9B; run inference-only and one-step QLoRA T4 probes; align Colab data setup with the Brain-1 tokenizer, Stack shards and external provenance JSONL.
 
 **P2:** audit and normalize SWE-smith/SWE-Dev/Primus data; implement tokenizer-aware external-base tool-call SFT; add secure-data ingestion, source-level licensing, secret screening and benchmark exclusion; bind RAG results into generation with source citations and ACL filtering.
+
+**P2.5:** add batch repository tools and validate 30B/70B dense target tensor shapes; design bounded browser/desktop connector policy. The full GUI/browser connector is not yet implemented.
 
 **P3:** security specialist experiments (TF-IDF baselines, tree ensembles, encoder models, anomaly detectors and GNN sequence/graph tasks); compare on source-disjoint datasets.
 

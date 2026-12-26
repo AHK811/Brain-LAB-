@@ -1,0 +1,22 @@
+[model]
+name = "brainlab-dense-30b-target"
+d_model = 6144
+n_layers = 72
+n_heads = 48
+n_kv_heads = 8
+head_dim = 128
+vocab_size = 32768
+context_len = 8192
+mlp_hidden = 17536
+n_experts = 1
+experts_per_token = 1
+router_aux_loss_coef = 0.0
+rms_norm_eps = 1e-6
+rope_theta = 10000.0
+dropout = 0.0
+tie_embeddings = false
+qkv_fused = true
+init_std = 0.006
+residual_scale_layers = 72
+param_budget = 30017427456
+param_tolerance = 0.001
