@@ -44,3 +44,15 @@ def test_generations_differ_only_where_the_upgrade_promised() -> None:
     for field in ("head_dim", "vocab_size", "mlp_hidden", "context_len", "experts_per_token",
                   "rms_norm_eps", "rope_theta", "qkv_fused", "tie_embeddings"):
         assert getattr(b1, field) == getattr(b2, field), f"{field} must stay invariant across the upgrade"
+
+
+def test_active_model_uses_48_heads_8k_context_and_uint16_64k_vocab() -> None:
+    spec = load_model_spec()
+    assert (spec.n_heads, spec.n_kv_heads, spec.head_dim) == (48, 12, 32)
+    assert spec.q_dim == 1536 and spec.q_dim != spec.d_model
+    assert spec.context_len == 8192
+    assert spec.vocab_size == 65536
+    assert spec.param_count == 725_779_456
+    assert spec.active_param_count == 329_417_728
+    assert spec.forward_matmul_param_count == 262_275_072
+    assert spec.vocab_size - 1 == 65535

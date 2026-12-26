@@ -26,6 +26,7 @@ _MODEL_KEYS = (
     "n_experts",
     "experts_per_token",
     "router_aux_loss_coef",
+    "router_z_loss_coef",
     "rms_norm_eps",
     "rope_theta",
     "dropout",
@@ -52,6 +53,7 @@ class ModelSpec:
     n_experts: int
     experts_per_token: int
     router_aux_loss_coef: float
+    router_z_loss_coef: float = 0.0
     rms_norm_eps: float
     rope_theta: float
     dropout: float
@@ -63,12 +65,16 @@ class ModelSpec:
     param_tolerance: float
 
     @property
+    def q_dim(self) -> int:
+        return self.n_heads * self.head_dim
+
+    @property
     def kv_dim(self) -> int:
         return self.n_kv_heads * self.head_dim
 
     @property
     def qkv_out(self) -> int:
-        return self.d_model + 2 * self.kv_dim
+        return self.q_dim + 2 * self.kv_dim
 
     @property
     def attn_scale(self) -> float:
@@ -82,7 +88,7 @@ class ModelSpec:
     def active_param_count(self) -> int:
         d, h, v = self.d_model, self.mlp_hidden, self.vocab_size
         embeddings = v * d if self.tie_embeddings else 2 * v * d
-        per_layer = self.qkv_out * d + d * d + 2 * d + 3 * self.experts_per_token * h * d
+        per_layer = self.qkv_out * d + self.q_dim * d + 2 * d + 3 * self.experts_per_token * h * d
         if self.n_experts > 1:
             per_layer += self.n_experts * d
         return embeddings + self.n_layers * per_layer + d
@@ -90,7 +96,7 @@ class ModelSpec:
     @property
     def forward_matmul_param_count(self) -> int:
         d, h = self.d_model, self.mlp_hidden
-        per_layer = self.qkv_out * d + d * d + 3 * self.experts_per_token * h * d
+        per_layer = self.qkv_out * d + self.q_dim * d + 3 * self.experts_per_token * h * d
         if self.n_experts > 1:
             per_layer += self.n_experts * d
         return self.n_layers * per_layer + self.vocab_size * d
@@ -108,7 +114,7 @@ class ModelSpec:
             p = f"layers.{i}."
             shapes[p + "attn_norm.weight"] = (d,)
             shapes[p + "attn_qkv.weight"] = (self.qkv_out, d)
-            shapes[p + "attn_proj.weight"] = (d, d)
+            shapes[p + "attn_proj.weight"] = (d, self.q_dim)
             shapes[p + "mlp_norm.weight"] = (d,)
             if self.n_experts > 1:
                 shapes[p + "mlp_router.weight"] = (self.n_experts, d)
@@ -124,8 +130,6 @@ class ModelSpec:
                       self.head_dim, self.mlp_hidden, self.residual_scale_layers, self.param_budget)
         if any(type(value) is not int or value < 1 for value in dimensions):
             raise ValueError("model dimensions and parameter budget must be positive integers")
-        if self.n_heads * self.head_dim != self.d_model:
-            raise ValueError(f"n_heads*head_dim={self.n_heads * self.head_dim} != d_model={self.d_model}")
         if self.n_heads % self.n_kv_heads:
             raise ValueError("n_heads must be divisible by n_kv_heads")
         if type(self.n_experts) is not int or self.n_experts not in {1, 4, 8}:
@@ -134,11 +138,13 @@ class ModelSpec:
             raise ValueError("experts_per_token must be 1 or 2 and no greater than n_experts")
         if not math.isfinite(self.router_aux_loss_coef) or self.router_aux_loss_coef < 0:
             raise ValueError("router_aux_loss_coef must be finite and non-negative")
+        if not math.isfinite(self.router_z_loss_coef) or self.router_z_loss_coef < 0:
+            raise ValueError("router_z_loss_coef must be finite and non-negative")
         if not 0 <= self.dropout < 1 or not math.isfinite(self.rope_theta) or self.rope_theta <= 0:
             raise ValueError("invalid dropout or RoPE theta")
         if not self.qkv_fused:
             raise ValueError("weights_format.md only defines fused qkv")
-        if self.vocab_size > 65535:
+        if self.vocab_size > 65536:
             raise ValueError("vocab must fit uint16 packed shards")
         if self.vocab_size < 259:
             raise ValueError("vocab must hold 256 byte tokens plus merges and specials")
@@ -157,7 +163,7 @@ class ModelSpec:
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> ModelSpec:
-        return cls(**{k: raw[k] for k in _MODEL_KEYS})
+        return cls(**{k: raw[k] for k in _MODEL_KEYS if k in raw})
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)

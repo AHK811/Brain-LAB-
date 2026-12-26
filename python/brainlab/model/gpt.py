@@ -30,6 +30,8 @@ class TransformerLM(nn.Module):
                 spec.rms_norm_eps,
                 spec.n_experts,
                 spec.experts_per_token,
+                spec.router_aux_loss_coef,
+                spec.router_z_loss_coef,
             )
             for _ in range(spec.n_layers)
         )
@@ -125,7 +127,7 @@ class TransformerLM(nn.Module):
             weights = weights * loss_weights
         loss = (losses * weights).sum() / weights.sum().clamp_min(torch.finfo(weights.dtype).tiny)
         if self.training:
-            loss = loss + self.spec.router_aux_loss_coef * balance
+            loss = loss + balance
         return logits, loss
 
     def forward(

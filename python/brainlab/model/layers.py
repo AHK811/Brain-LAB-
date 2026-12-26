@@ -46,16 +46,17 @@ KVCache = tuple[Tensor, Tensor]
 class CausalSelfAttention(nn.Module):
     def __init__(self, d_model: int, n_heads: int, n_kv_heads: int, head_dim: int, dropout: float) -> None:
         super().__init__()
-        if n_kv_heads < 1 or n_heads % n_kv_heads or n_heads * head_dim != d_model:
+        if n_kv_heads < 1 or n_heads < 1 or n_heads % n_kv_heads or head_dim < 2 or head_dim % 2:
             raise ValueError("invalid grouped-query attention dimensions")
         self.n_heads = n_heads
         self.n_kv_heads = n_kv_heads
         self.head_dim = head_dim
+        self.q_dim = n_heads * head_dim
         self.kv_dim = n_kv_heads * head_dim
         self.scale = 1.0 / math.sqrt(head_dim)
         self.dropout = dropout
-        self.qkv = nn.Linear(d_model, d_model + 2 * self.kv_dim, bias=False)
-        self.proj = nn.Linear(d_model, d_model, bias=False)
+        self.qkv = nn.Linear(d_model, self.q_dim + 2 * self.kv_dim, bias=False)
+        self.proj = nn.Linear(self.q_dim, d_model, bias=False)
 
     @torch.no_grad()
     def head_diagnostics(self, x: Tensor, cos: Tensor, sin: Tensor) -> dict[str, Tensor]:
@@ -69,7 +70,7 @@ class CausalSelfAttention(nn.Module):
         batch, sequence, width = x.shape
         if sequence < 1:
             raise ValueError("diagnostics need at least one token")
-        q, k, v = self.qkv(x).split((width, self.kv_dim, self.kv_dim), dim=-1)
+        q, k, v = self.qkv(x).split((self.q_dim, self.kv_dim, self.kv_dim), dim=-1)
         q = q.view(batch, sequence, self.n_heads, self.head_dim).transpose(1, 2)
         k = k.view(batch, sequence, self.n_kv_heads, self.head_dim).transpose(1, 2)
         v = v.view(batch, sequence, self.n_kv_heads, self.head_dim).transpose(1, 2)
@@ -105,7 +106,7 @@ class CausalSelfAttention(nn.Module):
 
     def forward(self, x: Tensor, cos: Tensor, sin: Tensor, cache: KVCache | None = None) -> tuple[Tensor, KVCache]:
         b, t, d = x.shape
-        q, k, v = self.qkv(x).split((d, self.kv_dim, self.kv_dim), dim=-1)
+        q, k, v = self.qkv(x).split((self.q_dim, self.kv_dim, self.kv_dim), dim=-1)
         q = q.view(b, t, self.n_heads, self.head_dim).transpose(1, 2)
         k = k.view(b, t, self.n_kv_heads, self.head_dim).transpose(1, 2)
         v = v.view(b, t, self.n_kv_heads, self.head_dim).transpose(1, 2)
@@ -128,7 +129,7 @@ class CausalSelfAttention(nn.Module):
             dropout_p=self.dropout if self.training else 0.0,
             enable_gqa=self.n_heads != self.n_kv_heads,
         )
-        return self.proj(out.transpose(1, 2).reshape(b, t, d)), (k, v)
+        return self.proj(out.transpose(1, 2).reshape(b, t, self.q_dim)), (k, v)
 
 
 class SwiGLUMLP(nn.Module):
@@ -149,7 +150,7 @@ class SparseMoE(nn.Module):
         self.router = nn.Linear(d_model, n_experts, bias=False)
         self.experts = nn.ModuleList(SwiGLUMLP(d_model, hidden) for _ in range(n_experts))
 
-    def forward(self, x: Tensor) -> tuple[Tensor, Tensor]:
+    def forward(self, x: Tensor) -> tuple[Tensor, Tensor, Tensor]:
         flat = x.reshape(-1, x.shape[-1])
         with torch.autocast(device_type=x.device.type, enabled=False):
             scores = F.linear(flat.float(), self.router.weight.float())
@@ -166,18 +167,24 @@ class SparseMoE(nn.Module):
         if self.training:
             frequency = F.one_hot(selected, len(self.experts)).float().mean(dim=(0, 1))
             balance = len(self.experts) * (probabilities.mean(dim=0) * frequency).sum()
+            # Switch-style router z-loss discourages excessively large router logits.
+            z_loss = torch.logsumexp(scores, dim=-1).square().mean()
         else:
             balance = x.new_zeros((), dtype=torch.float32)
-        return out.view_as(x), balance
+            z_loss = x.new_zeros((), dtype=torch.float32)
+        return out.view_as(x), balance, z_loss
 
 
 class TransformerBlock(nn.Module):
     def __init__(self, d_model: int, n_heads: int, n_kv_heads: int, head_dim: int,
-                 hidden: int, dropout: float, rms_eps: float, n_experts: int, experts_per_token: int) -> None:
+                 hidden: int, dropout: float, rms_eps: float, n_experts: int, experts_per_token: int,
+                 router_aux_loss_coef: float = 0.0, router_z_loss_coef: float = 0.0) -> None:
         super().__init__()
         self.attn_norm = RMSNorm(d_model, rms_eps)
         self.attn = CausalSelfAttention(d_model, n_heads, n_kv_heads, head_dim, dropout)
         self.mlp_norm = RMSNorm(d_model, rms_eps)
+        self.router_aux_loss_coef = router_aux_loss_coef
+        self.router_z_loss_coef = router_z_loss_coef
         self.mlp = (SwiGLUMLP(d_model, hidden) if n_experts == 1 else
                     SparseMoE(d_model, hidden, n_experts, experts_per_token))
 
@@ -186,10 +193,12 @@ class TransformerBlock(nn.Module):
         x = x + attention
         normalized = self.mlp_norm(x)
         if isinstance(self.mlp, SparseMoE):
-            residual, balance = self.mlp(normalized)
+            residual, balance, z_loss = self.mlp(normalized)
+            auxiliary = self.router_aux_loss_coef * balance + self.router_z_loss_coef * z_loss
         else:
-            residual, balance = self.mlp(normalized), x.new_zeros((), dtype=torch.float32)
-        return x + residual, balance, updated
+            residual = self.mlp(normalized)
+            auxiliary = x.new_zeros((), dtype=torch.float32)
+        return x + residual, auxiliary, updated
 
     def forward(self, x: Tensor, cos: Tensor, sin: Tensor) -> tuple[Tensor, Tensor]:
         x, balance, _ = self._forward(x, cos, sin, None)

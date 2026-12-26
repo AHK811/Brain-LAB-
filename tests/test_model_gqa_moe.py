@@ -13,7 +13,7 @@ from brainlab.model.layers import SparseMoE, apply_rope
 def manual_grouped_attention(block, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
     attn = block.attn
     b, t, d = x.shape
-    q, k, v = attn.qkv(x).split((d, attn.kv_dim, attn.kv_dim), dim=-1)
+    q, k, v = attn.qkv(x).split((attn.q_dim, attn.kv_dim, attn.kv_dim), dim=-1)
     q = apply_rope(q.view(b, t, attn.n_heads, attn.head_dim).transpose(1, 2), cos, sin)
     k = apply_rope(k.view(b, t, attn.n_kv_heads, attn.head_dim).transpose(1, 2), cos, sin)
     v = v.view(b, t, attn.n_kv_heads, attn.head_dim).transpose(1, 2)
@@ -24,7 +24,7 @@ def manual_grouped_attention(block, x: torch.Tensor, cos: torch.Tensor, sin: tor
     scores = scores.masked_fill(~torch.ones(t, t, dtype=torch.bool).tril(), float("-inf"))
     probabilities = torch.softmax(scores, dim=-1)
     out = (probabilities @ v).to(q.dtype)
-    return attn.proj(out.transpose(1, 2).reshape(b, t, d))
+    return attn.proj(out.transpose(1, 2).reshape(b, t, attn.q_dim))
 
 
 def test_grouped_query_attention_matches_an_independent_repeat_impl(smoke_spec) -> None:
@@ -48,10 +48,10 @@ def test_kv_projection_is_narrower_than_q(smoke_spec) -> None:
     model = TransformerLM(smoke_spec)
     attn = model.blocks[0].attn
     assert attn.kv_dim == smoke_spec.n_kv_heads * smoke_spec.head_dim
-    assert attn.qkv.out_features == smoke_spec.d_model + 2 * attn.kv_dim
+    assert attn.qkv.out_features == smoke_spec.q_dim + 2 * attn.kv_dim
     assert attn.n_heads != attn.n_kv_heads, "the smoke spec must exercise the grouped case"
-    k_rows = attn.qkv.weight[smoke_spec.d_model : smoke_spec.d_model + attn.kv_dim]
-    v_rows = attn.qkv.weight[smoke_spec.d_model + attn.kv_dim :]
+    k_rows = attn.qkv.weight[smoke_spec.q_dim : smoke_spec.q_dim + attn.kv_dim]
+    v_rows = attn.qkv.weight[smoke_spec.q_dim + attn.kv_dim :]
     assert k_rows.shape == v_rows.shape == (attn.kv_dim, smoke_spec.d_model)
 
 
@@ -63,7 +63,7 @@ def test_moe_routes_every_token_to_exactly_two_experts_without_dropping(smoke_sp
     x = torch.randn(3, 7, smoke_spec.d_model)
     flat = x.reshape(-1, smoke_spec.d_model)
     with torch.no_grad():
-        out, balance = moe(x)
+        out, balance, z_loss = moe(x)
         scores = flat @ moe.router.weight.t()
         selected = scores.argsort(dim=-1, descending=True, stable=True)[:, : moe.experts_per_token]
         weights = scores.gather(1, selected).softmax(dim=-1)
@@ -73,7 +73,7 @@ def test_moe_routes_every_token_to_exactly_two_experts_without_dropping(smoke_sp
                 rebuilt[row] += weights[row, slot] * moe.experts[selected[row, slot]](flat[row : row + 1])[0]
         assert torch.allclose(out.reshape(-1, smoke_spec.d_model), rebuilt, atol=1e-5)
     assert selected.shape == (flat.shape[0], 2)
-    assert bool(balance == 0), "the load-balancing loss is a training quantity"
+    assert bool(balance == 0) and bool(z_loss == 0), "router losses are training quantities"
 
 
 def test_moe_aux_loss_is_layer_averaged_and_only_added_while_training(smoke_spec) -> None:
@@ -90,9 +90,9 @@ def test_moe_aux_loss_is_layer_averaged_and_only_added_while_training(smoke_spec
     model.train()
     _, train_loss = model(ids, targets)
     assert 0.0 <= float(balance) <= float(smoke_spec.n_experts), f"layer-mean balance out of range: {balance}"
-    plain = float(train_loss.detach()) - smoke_spec.router_aux_loss_coef * float(balance)
+    plain = float(train_loss.detach()) - float(balance)
     assert math.isclose(plain, float(eval_loss), rel_tol=1e-4, abs_tol=1e-6), (
-        "train loss must be the eval loss plus coef times the layer-mean balance"
+        "train loss must include the separately weighted router balance and z-loss"
     )
 
 
@@ -103,7 +103,7 @@ def test_router_breaks_ties_by_expert_index(smoke_spec) -> None:
     moe.router.weight.data.zero_()
     x = torch.randn(1, 2, smoke_spec.d_model)
     with torch.no_grad():
-        out, _ = moe(x)
+        out, _, _ = moe(x)
         expected = (moe.experts[0](x) + moe.experts[1](x)) / 2
         unselected = moe.experts[2](x)
     assert torch.allclose(out, expected, atol=1e-6), "equal router scores must select the lowest indices"
@@ -151,3 +151,38 @@ def test_parameter_count_and_shapes_come_from_the_spec(smoke_spec) -> None:
     assert stored["lm_head.weight"] == (smoke_spec.vocab_size, smoke_spec.d_model)
     assert stored["blocks.0.attn.qkv.weight"] == (smoke_spec.qkv_out, smoke_spec.d_model)
     assert stored["blocks.0.mlp.experts.3.down.weight"] == (smoke_spec.d_model, smoke_spec.mlp_hidden)
+
+
+def test_attention_supports_query_width_larger_than_residual_width(smoke_spec) -> None:
+    from dataclasses import replace
+
+    candidate = replace(smoke_spec, n_heads=6, n_kv_heads=2, head_dim=16, param_budget=0)
+    candidate = replace(candidate, param_budget=candidate.param_count)
+    model = TransformerLM(candidate).eval()
+    ids = torch.randint(0, candidate.vocab_size, (1, 9))
+    with torch.no_grad():
+        logits = model(ids)
+        first, cache = model.forward_cached(ids[:, :5])
+        second, cache = model.forward_cached(ids[:, 5:], cache=cache)
+    assert candidate.q_dim == 96 and candidate.d_model == 64
+    assert model.blocks[0].attn.qkv.weight.shape == (candidate.qkv_out, candidate.d_model)
+    assert model.blocks[0].attn.proj.weight.shape == (candidate.d_model, candidate.q_dim)
+    assert logits.shape == (1, 9, candidate.vocab_size)
+    assert torch.allclose(torch.cat((first, second), dim=1), logits, atol=2e-4, rtol=2e-4)
+
+
+def test_router_z_loss_is_finite_and_used_only_during_training(smoke_spec) -> None:
+    from dataclasses import replace
+
+    candidate = replace(smoke_spec, router_z_loss_coef=1e-3)
+    model = TransformerLM(candidate)
+    ids = torch.randint(0, candidate.vocab_size, (2, 8))
+    targets = torch.randint(0, candidate.vocab_size, (2, 8))
+    model.train()
+    _, training_loss = model(ids, targets)
+    model.eval()
+    with torch.no_grad():
+        _, evaluation_loss = model(ids, targets)
+    assert torch.isfinite(training_loss)
+    assert torch.isfinite(evaluation_loss)
+    assert float(training_loss) >= float(evaluation_loss)
