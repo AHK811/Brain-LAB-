@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import difflib
 import os
 import subprocess
 import sys
@@ -157,6 +158,171 @@ class RepositoryWorkspace:
             args.append(self._path(path).relative_to(self.root).as_posix())
         return self._git(args)
 
+
+    def read_files(self, paths: list[str]) -> dict[str, Any]:
+        """Read a bounded batch of repository files with one host-tool invocation."""
+        if not isinstance(paths, list) or not 1 <= len(paths) <= 32:
+            raise ToolError("read_files requires between 1 and 32 paths")
+        if any(not isinstance(path, str) for path in paths):
+            raise ToolError("every read_files path must be text")
+        if len(set(paths)) != len(paths):
+            raise ToolError("read_files paths must be unique")
+        files = [self.read_file(path) for path in paths]
+        total_bytes = sum(len(item["text"].encode("utf-8")) for item in files)
+        if total_bytes > self.limits.max_result_bytes:
+            raise ToolError(
+                f"combined read exceeds the {self.limits.max_result_bytes}-byte tool-result limit; "
+                "read fewer or smaller files"
+            )
+        return {"files": files, "file_count": len(files), "total_bytes": total_bytes}
+
+    def apply_file_batch(self, edits: list[dict[str, str]]) -> dict[str, Any]:
+        """Approve and apply a bounded batch of text-file replacements.
+
+        New content is staged before any replacement. Existing files are backed up;
+        if a replacement fails, already replaced files are restored best-effort.
+        This is not a filesystem-wide transaction, so the caller receives an error
+        if rollback itself cannot be completed.
+        """
+        if not self.allow_writes:
+            raise ToolError("writes are disabled in this agent session")
+        if not isinstance(edits, list) or not 1 <= len(edits) <= 32:
+            raise ToolError("apply_file_batch requires between 1 and 32 file edits")
+
+        prepared: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for edit in edits:
+            if not isinstance(edit, dict) or set(edit) != {"path", "content"}:
+                raise ToolError("each edit requires exactly path and content")
+            raw_path, content = edit["path"], edit["content"]
+            if not isinstance(raw_path, str) or not isinstance(content, str):
+                raise ToolError("edit path and content must be text")
+            target = self._path(raw_path)
+            relative = target.relative_to(self.root).as_posix()
+            if relative in seen:
+                raise ToolError("batch contains duplicate target paths")
+            seen.add(relative)
+            if target.is_dir():
+                raise ToolError(f"write target is a directory: {relative}")
+            payload = content.encode("utf-8")
+            if len(payload) > self.limits.max_file_bytes:
+                raise ToolError(f"write exceeds the configured file-size limit: {relative}")
+            original = None
+            original_mode = 0o644
+            if target.exists():
+                if not target.is_file() or target.stat().st_size > self.limits.max_file_bytes:
+                    raise ToolError(f"existing target must be a bounded regular file: {relative}")
+                original = target.read_bytes()
+                try:
+                    old_text = original.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise ToolError(f"refusing to replace a non-UTF-8 file: {relative}") from exc
+                original_mode = target.stat().st_mode & 0o777
+            else:
+                old_text = ""
+            new_text = content
+            diff = list(difflib.unified_diff(
+                old_text.splitlines(), new_text.splitlines(),
+                fromfile=f"a/{relative}", tofile=f"b/{relative}", lineterm="",
+            ))
+            prepared.append({
+                "path": relative,
+                "target": target,
+                "payload": payload,
+                "original": original,
+                "original_mode": original_mode,
+                "added_lines": sum(line.startswith("+") and not line.startswith("+++") for line in diff),
+                "removed_lines": sum(line.startswith("-") and not line.startswith("---") for line in diff),
+            })
+
+        approval_detail = "; ".join(
+            f"{item['path']} (+{item['added_lines']}/-{item['removed_lines']})"
+            for item in prepared
+        )
+        if not self.approve("write_batch", approval_detail):
+            raise ToolError("human approval denied the multi-file write")
+
+        staged: dict[str, Path] = {}
+        backups: dict[str, Path] = {}
+        committed: list[dict[str, Any]] = []
+
+        def stage(directory: Path, prefix: str, payload: bytes, mode: int) -> Path:
+            fd, name = tempfile.mkstemp(prefix=prefix, dir=directory)
+            path = Path(name)
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(payload)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.chmod(path, mode)
+            except Exception:
+                path.unlink(missing_ok=True)
+                raise
+            return path
+
+        try:
+            for item in prepared:
+                target = item["target"]
+                target.parent.mkdir(parents=True, exist_ok=True)
+                parent = target.parent.resolve(strict=True)
+                try:
+                    parent.relative_to(self.root)
+                except ValueError as exc:
+                    raise ToolError("write parent escapes the repository workspace") from exc
+                if parent != target.parent:
+                    raise ToolError("symlinked parent directories are not allowed")
+                staged[item["path"]] = stage(
+                    parent, ".brain2-batch-", item["payload"],
+                    item["original_mode"],
+                )
+                if item["original"] is not None:
+                    backups[item["path"]] = stage(
+                        parent, ".brain2-backup-", item["original"],
+                        item["original_mode"],
+                    )
+
+            for item in prepared:
+                target = item["target"]
+                # Revalidate immediately before replacement to reduce path-race risk.
+                checked = self._path(item["path"])
+                if checked != target or target.parent.resolve(strict=True) != target.parent:
+                    raise ToolError(f"target path changed during batch preparation: {item['path']}")
+                os.replace(staged.pop(item["path"]), target)
+                committed.append(item)
+
+        except Exception as exc:
+            rollback_errors = []
+            for item in reversed(committed):
+                path = item["path"]
+                try:
+                    if path in backups:
+                        os.replace(backups.pop(path), item["target"])
+                    else:
+                        item["target"].unlink(missing_ok=True)
+                except OSError as rollback_exc:
+                    rollback_errors.append(f"{path}: {type(rollback_exc).__name__}")
+            detail = f"multi-file write failed: {type(exc).__name__}"
+            if rollback_errors:
+                detail += "; rollback incomplete for " + ", ".join(rollback_errors)
+            raise ToolError(detail) from None
+        finally:
+            for path in (*staged.values(), *backups.values()):
+                path.unlink(missing_ok=True)
+
+        return {
+            "status": "written",
+            "transaction": "staged replacements with best-effort rollback",
+            "files": [
+                {
+                    "path": item["path"],
+                    "bytes_written": len(item["payload"]),
+                    "added_lines": item["added_lines"],
+                    "removed_lines": item["removed_lines"],
+                }
+                for item in prepared
+            ],
+        }
+
     def write_file(self, path: str, content: str) -> dict[str, Any]:
         if not self.allow_writes:
             raise ToolError("writes are disabled in this agent session")
@@ -233,6 +399,31 @@ def create_repository_tool_runner(workspace: RepositoryWorkspace, *, max_calls: 
         "repo_git_diff": Tool(lambda path="": workspace.git_diff(path), {
             "type": "object", "properties": {"path": {"type": "string", "maxLength": 512}},
             "required": [], "additionalProperties": False,
+        }),
+        "repo_read_files": Tool(lambda paths: workspace.read_files(paths), {
+            "type": "object",
+            "properties": {"paths": {
+                "type": "array",
+                "items": {"type": "string", "minLength": 1, "maxLength": 512},
+                "minItems": 1, "maxItems": 32,
+            }},
+            "required": ["paths"], "additionalProperties": False,
+        }),
+        "repo_apply_file_batch": Tool(lambda edits: workspace.apply_file_batch(edits), {
+            "type": "object",
+            "properties": {"edits": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "minLength": 1, "maxLength": 512},
+                        "content": {"type": "string"},
+                    },
+                    "required": ["path", "content"], "additionalProperties": False,
+                },
+                "minItems": 1, "maxItems": 32,
+            }},
+            "required": ["edits"], "additionalProperties": False,
         }),
         "repo_write_file": Tool(lambda path, content: workspace.write_file(path, content), {
             "type": "object", "properties": {"path": {"type": "string", "minLength": 1, "maxLength": 512}, "content": {"type": "string"}},

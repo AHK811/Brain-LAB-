@@ -30,6 +30,8 @@ TOOL_INSTRUCTIONS = """Available structured tools (exact names and JSON argument
 - repo_search_text: {"query":"text","path":".","limit":30}
 - repo_git_status: {}
 - repo_git_diff: {"path":"relative/path"}  (path optional)
+- repo_read_files: {"paths":["src/a.py","src/b.py"]} (up to 32 bounded files in one call)
+- repo_apply_file_batch: {"edits":[{"path":"src/a.py","content":"complete replacement text"},{"path":"src/b.py","content":"complete replacement text"}]} (up to 32 files; disabled unless host flag enabled; one approval covers the complete batch)
 - repo_write_file: {"path":"relative/file","content":"complete replacement text"} (disabled unless host flag enabled; then each write requires approval)
 - repo_run_tests: {"target":"tests/test_name.py","timeout":60} (disabled unless host flag enabled; then each test invocation requires approval)
 

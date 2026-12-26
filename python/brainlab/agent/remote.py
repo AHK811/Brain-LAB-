@@ -27,6 +27,8 @@ TOOL_DESCRIPTIONS = {
     "repo_search_text": "Search bounded repository text for a literal query.",
     "repo_git_status": "Read Git working-tree status. This does not modify the repository.",
     "repo_git_diff": "Read a bounded Git diff. This does not modify the repository.",
+    "repo_read_files": "Read up to 32 bounded UTF-8 files under the repository workspace in one call.",
+    "repo_apply_file_batch": "Stage and apply up to 32 repository file replacements. One host-side approval is required for the complete batch.",
     "repo_write_file": "Write a complete file under the repository workspace. Host-side approval is required.",
     "repo_run_tests": "Run a named pytest target under tests/. Host-side approval is required.",
 }
