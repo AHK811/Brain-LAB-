@@ -10,6 +10,8 @@ from typing import Any
 
 import numpy as np
 
+from brainlab.eval.constraints import ConstraintError, schema_pattern, validate_schema
+
 from brainlab.data.pack import PackConfig
 from brainlab.data.shards import write_weighted_shards
 from brainlab.spec.config import load_raw_config
@@ -21,9 +23,40 @@ from brainlab.model.reasoning import ReasoningMode, reasoning_mode_instruction
 @dataclass(frozen=True)
 class ChatFormat:
     system: str = "<|system|>"
-    user: str = "<|user|>"
-    assistant: str = "<|assistant|>"
-    turn_end: str = "<|turn_end|>"
+    user: strdef _tool_schemas(record: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
+    raw_tools = record.get("tools", [])
+    if not isinstance(raw_tools, list):
+        raise ValueError("tools must be a list")
+    schemas: dict[str, Mapping[str, Any]] = {}
+    for item in raw_tools:
+        if not isinstance(item, dict) or set(item) - {"name", "description", "arguments_schema"}:
+            raise ValueError("tool definitions require name and arguments_schema")
+        name = item.get("name")
+        schema = item.get("arguments_schema")
+        if not isinstance(name, str) or not name or name in schemas:
+            raise ValueError("tool names must be non-empty and unique")
+        if not isinstance(schema, Mapping) or schema.get("type") != "object":
+            raise ValueError(f"tool {name!r} requires an object arguments schema")
+        try:
+            schema_pattern(schema)
+        except ConstraintError as exc:
+            raise ValueError(f"tool {name!r} has an unsupported arguments schema: {exc}") from exc
+        schemas[name] = schema
+    return schemas
+
+
+def _order_by_schema(value: Any, schema: Mapping[str, Any]) -> Any:
+    kind = schema.get("type")
+    if kind == "object":
+        properties = schema.get("properties", {})
+        return {
+            key: _order_by_schema(value[key], properties[key])
+            for key in properties
+            if key in value
+        }
+    if kind == "array":
+        return [_order_by_schema(item, schema["items"]) for item in value]
+    return value
 
 
 def encode_chat(
@@ -35,6 +68,7 @@ def encode_chat(
     messages = record.get("messages")
     if not isinstance(messages, list) or not messages:
         raise ValueError("chat_sft requires a non-empty messages list")
+    tool_schemas = _tool_schemas(record)
     effort = record.get("reasoning_effort")
     if effort is not None:
         try:
@@ -52,6 +86,9 @@ def encode_chat(
     weights: list[float] = []
     has_assistant = False
     last_assistant = False
+    pending_tool: str | None = None
+    call_start = call_end = response_start = response_end = None
+
     for message in messages:
         if not isinstance(message, dict) or set(message) - {"role", "content"}:
             raise ValueError("messages contain only role and content")
@@ -59,6 +96,8 @@ def encode_chat(
         if role not in roles:
             raise ValueError(f"unsupported chat role {role!r}")
         assistant = role == "assistant"
+        if pending_tool is not None and not assistant:
+            raise ValueError("a tool call must be followed by its matching assistant tool result")
         last_assistant = assistant
         has_assistant |= assistant
         ids.append(roles[role])
@@ -66,28 +105,97 @@ def encode_chat(
         content = message.get("content")
         parts = [{"type": "text", "text": content}] if isinstance(content, str) else content
         if not isinstance(parts, list):
-            raise ValueError("content must be text or a list of typed text/thought parts")
+            raise ValueError("content must be text or a list of typed text/thought/tool parts")
+
         for part in parts:
-            if not isinstance(part, dict) or set(part) != {"type", "text"} or not isinstance(part["text"], str):
-                raise ValueError("content parts require exactly type and text")
+            if not isinstance(part, dict) or not isinstance(part.get("type"), str):
+                raise ValueError("content parts require a string type")
             kind = part["type"]
-            if kind not in {"text", "thought"} or (kind == "thought" and not assistant):
-                raise ValueError("thought parts are allowed only in assistant turns")
-            if kind == "thought":
-                ids.append(control_id(tokenizer, objective.thought_start))
+            if kind in {"text", "thought"}:
+                if set(part) != {"type", "text"} or not isinstance(part["text"], str):
+                    raise ValueError("text/thought parts require exactly type and text")
+                if kind == "thought" and not assistant:
+                    raise ValueError("thought parts are allowed only in assistant turns")
+                if kind == "thought":
+                    ids.append(control_id(tokenizer, objective.thought_start))
+                    weights.append(1.0)
+                encoded = list(tokenizer.encode(part["text"], allow_special=False))
+                ids.extend(encoded)
+                weight = objective.thought_weight if kind == "thought" else float(assistant)
+                weights.extend([weight] * len(encoded))
+                if kind == "thought":
+                    ids.append(control_id(tokenizer, objective.thought_end))
+                    weights.append(1.0)
+                continue
+
+            if kind == "tool_call":
+                if not assistant:
+                    raise ValueError("tool calls are allowed only in assistant turns")
+                if pending_tool is not None:
+                    raise ValueError("only one outstanding tool call is supported")
+                if set(part) != {"type", "name", "arguments"}:
+                    raise ValueError("tool_call parts require exactly type, name and arguments")
+                name = part["name"]
+                arguments = part["arguments"]
+                if not isinstance(name, str) or name not in tool_schemas:
+                    raise ValueError("tool call names must match a declared tool")
+                if not isinstance(arguments, dict):
+                    raise ValueError("tool call arguments must be an object")
+                schema = tool_schemas[name]
+                try:
+                    validate_schema(arguments, schema)
+                except ConstraintError as exc:
+                    raise ValueError(f"tool call arguments do not match {name!r}: {exc}") from exc
+                ordered_arguments = _order_by_schema(arguments, schema)
+                payload = json.dumps(
+                    {"name": name, "arguments": ordered_arguments},
+                    ensure_ascii=False, separators=(",", ":"), allow_nan=False,
+                )
+                call_start = call_start if call_start is not None else control_id(tokenizer, "<|call_start|>")
+                call_end = call_end if call_end is not None else control_id(tokenizer, "<|call_end|>")
+                ids.append(call_start)
                 weights.append(1.0)
-            encoded = list(tokenizer.encode(part["text"], allow_special=False))
-            ids.extend(encoded)
-            weight = objective.thought_weight if kind == "thought" else float(assistant)
-            weights.extend([weight] * len(encoded))
-            if kind == "thought":
-                ids.append(control_id(tokenizer, objective.thought_end))
+                encoded = list(tokenizer.encode(payload, allow_special=False))
+                ids.extend(encoded)
+                weights.extend([1.0] * len(encoded))
+                ids.append(call_end)
                 weights.append(1.0)
+                pending_tool = name
+                continue
+
+            if kind == "tool_result":
+                if not assistant:
+                    raise ValueError("tool results are allowed only in assistant training traces")
+                if pending_tool is None:
+                    raise ValueError("tool result has no preceding tool call")
+                if set(part) != {"type", "name", "text"} or not isinstance(part["text"], str):
+                    raise ValueError("tool_result parts require exactly type, name and text")
+                if part["name"] != pending_tool:
+                    raise ValueError("tool result name does not match the outstanding tool call")
+                response_start = response_start if response_start is not None else control_id(tokenizer, "<|response_start|>")
+                response_end = response_end if response_end is not None else control_id(tokenizer, "<|response_end|>")
+                ids.append(response_start)
+                weights.append(0.0)
+                encoded = list(tokenizer.encode(part["text"], allow_special=False))
+                ids.extend(encoded)
+                weights.extend([0.0] * len(encoded))
+                ids.append(response_end)
+                weights.append(0.0)
+                pending_tool = None
+                continue
+
+            raise ValueError(f"unsupported content part type {kind!r}")
+
+        if pending_tool is not None:
+            raise ValueError("each tool call must have a matching tool result in the same assistant turn")
         ids.append(turn_end)
         weights.append(float(assistant))
     if not has_assistant:
         raise ValueError("chat_sft requires at least one assistant turn")
     ids.append(tokenizer.eos_id)
+    weights.append(float(last_assistant))
+    return ids, weights
+end(tokenizer.eos_id)
     weights.append(float(last_assistant))
     return ids, weights
 
