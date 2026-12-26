@@ -53,7 +53,6 @@ class ModelSpec:
     n_experts: int
     experts_per_token: int
     router_aux_loss_coef: float
-    router_z_loss_coef: float = 0.0
     rms_norm_eps: float
     rope_theta: float
     dropout: float
@@ -63,6 +62,7 @@ class ModelSpec:
     residual_scale_layers: int
     param_budget: int
     param_tolerance: float
+    router_z_loss_coef: float = 0.0
 
     @property
     def q_dim(self) -> int:
