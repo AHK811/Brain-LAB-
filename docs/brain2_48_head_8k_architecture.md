@@ -43,3 +43,8 @@ No single component guarantees reliability. Validate through multi-seed ablation
 FP32 weights are approximately 2.70 GiB; FP16 weights approximately 1.35 GiB, excluding gradients, optimizer state, activations and cache. An 8K sequence is substantially more demanding than a 1K sequence. Run a measured one-step GPU fit probe before selecting microbatch/sequence settings; no T4 8K fit is claimed.
 
 The prior 640M checkpoint is not compatible with this generation: QKV projections, attention output projections, embedding rows and LM-head rows differ. Start a new native checkpoint from this generation or use a compatible external pretrained base through the separate adapter backend. Brain-1 remains untouched.
+
+
+## Tokenizer preparation
+
+The 64K generation requires a new tokenizer with the v2 control-token suffix. Train it from training-only licensed corpus text using Rust `train-bpe --vocab-size 65536 --control-tokens`, then prepare fresh train/validation shards. The legacy tokenizer trainer default remains v1 for archived compatibility. Do not reuse Brain-1 32K IDs or packed shards.

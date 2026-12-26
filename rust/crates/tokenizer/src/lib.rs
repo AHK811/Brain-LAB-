@@ -5,7 +5,7 @@ pub mod vocab;
 pub use pre_tokenize::{
     char_class, pre_tokenize, split_digit_run, word_chunks, Class, MAX_WORD_BYTES,
 };
-pub use train::{train_bpe, TrainStats};
+pub use train::{train_bpe, train_bpe_with_control_tokens, TrainStats};
 pub use vocab::{Vocab, BYTE_TOKENS, FORMAT_VERSION, MAGIC};
 
 pub struct Tokenizer {

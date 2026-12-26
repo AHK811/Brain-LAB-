@@ -1,5 +1,5 @@
 use crate::pre_tokenize::pre_tokenize;
-use crate::vocab::Vocab;
+use crate::vocab::{Vocab, BYTE_TOKENS, CONTROL_TOKENS, SPECIAL_TOKEN_COUNT};
 use anyhow::{ensure, Result};
 use std::collections::HashMap;
 
@@ -17,9 +17,18 @@ pub struct TrainStats {
 }
 
 pub fn train_bpe(texts: &[String], target_vocab: usize) -> Result<(Vocab, TrainStats)> {
+    train_bpe_with_control_tokens(texts, target_vocab, false)
+}
+
+pub fn train_bpe_with_control_tokens(
+    texts: &[String],
+    target_vocab: usize,
+    include_control_tokens: bool,
+) -> Result<(Vocab, TrainStats)> {
+    let special_count = if include_control_tokens { SPECIAL_TOKEN_COUNT } else { 2 };
     ensure!(
-        target_vocab > 258,
-        "vocab must exceed 256 byte tokens plus two specials"
+        target_vocab > BYTE_TOKENS + special_count,
+        "vocab must exceed 256 byte tokens plus the selected special-token suffix"
     );
     let mut counts: HashMap<Vec<u8>, usize> = HashMap::new();
     let mut instances = 0usize;
@@ -53,7 +62,7 @@ pub fn train_bpe(texts: &[String], target_vocab: usize) -> Result<(Vocab, TrainS
         }
     }
 
-    let max_merges = target_vocab - 258;
+    let max_merges = target_vocab - BYTE_TOKENS - special_count;
     let mut largest = 0usize;
     while merges.len() < max_merges {
         let mut best: Option<((u32, u32), usize, usize)> = None;
@@ -126,6 +135,9 @@ pub fn train_bpe(texts: &[String], target_vocab: usize) -> Result<(Vocab, TrainS
         }
     }
 
+    if include_control_tokens {
+        tokens.extend(CONTROL_TOKENS.iter().map(|label| label.as_bytes().to_vec()));
+    }
     tokens.push(PAD_LABEL.to_vec());
     tokens.push(EOS_LABEL.to_vec());
     let stopped_early = merges.len() < max_merges;

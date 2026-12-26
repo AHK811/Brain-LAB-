@@ -1,5 +1,5 @@
 use brainlab_tokenizer::{
-    char_class, pre_tokenize, split_digit_run, vocab::Vocab, word_chunks, Class,
+    char_class, pre_tokenize, split_digit_run, train_bpe_with_control_tokens, vocab::Vocab, word_chunks, Class,
 };
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -165,4 +165,37 @@ fn class_rules_follow_the_spec() {
     assert_eq!(char_class(&text, 5), Class::Alnum);
     assert_eq!(char_class(&text, 16), Class::Whitespace);
     assert_eq!(char_class(&text, 18), Class::Other);
+}
+
+
+#[test]
+fn trainer_can_emit_version_two_control_tokens_without_changing_legacy_default() {
+    let corpus = vec![
+        "def secure_read(path): return read_file(path)".to_string(),
+        "def secure_write(path, content): return write_file(path, content)".to_string(),
+        "tool_call tool_result repository workspace secure file".to_string(),
+    ];
+
+    let (legacy, _) = brainlab_tokenizer::train_bpe(&corpus, 320).unwrap();
+    assert_eq!(legacy.format_version(), 1);
+    assert!(legacy.special_id("<|call_start|>").is_none());
+
+    let (control, stats) = train_bpe_with_control_tokens(&corpus, 320, true).unwrap();
+    assert_eq!(control.format_version(), 2);
+    assert!(stats.vocab_size <= 320);
+    assert_eq!(control.special_tokens().len(), 14);
+    let call_id = control.special_id("<|call_start|>").unwrap();
+    assert_eq!(
+        control.encode_with_special("before<|call_start|>after", true),
+        [
+            control.encode("before"),
+            vec![call_id],
+            control.encode("after"),
+        ].concat()
+    );
+    assert!(control.merges_txt().starts_with("#version: 2.0\n"));
+    let rebuilt = Vocab::from_bin(&control.to_bin()).unwrap();
+    assert_eq!(rebuilt.format_version(), 2);
+    assert_eq!(rebuilt.special_tokens(), control.special_tokens());
+    assert_eq!(Vocab::from_json_and_merges(&control.vocab_json(), &control.merges_txt()).unwrap().format_version(), 2);
 }
