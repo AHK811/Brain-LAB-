@@ -1,6 +1,6 @@
 # Weights format
 
-`brainlab-moe-640m` ships as one single-file [safetensors](https://huggingface.co/docs/safetensors) checkpoint. Every backend in this repo loads the same file. Nothing else is a source of weights.
+Brain-2 generations use one single-file [safetensors](https://huggingface.co/docs/safetensors) checkpoint. Every backend in this repo loads the same file. The historical 640M tensor table below is retained for checkpoint compatibility; the active 725M tensor layout is specified in the addendum at the end of this document.
 
 `brainlab.spec_version` is `"2"`. A version-1 file is not a version-2 file: the qkv row count, the head layout, the existence of `lm_head.weight` and the expert naming all changed, so a loader rejects the version rather than guessing.
 
@@ -105,3 +105,24 @@ with the measurement contract: forward-only (no backward), logits for **all** `B
 Three counts stay separate and all three are written into every golden record: `brainlab.params_stored` (`637,699,072`), `brainlab.params_active` (`241,337,344`, the architecture's per-token active-parameter statistic, which *includes* both embedding tables) and `brainlab.params_matmul` (`207,749,120`, the compute-accounting basis). Using `params_active` for FLOPs overstates linear work by `2 * vocab_size * d_model` per token; using `params_stored` overstates it by the inactive experts. `brainlab.traffic_bytes` for `forward` is an **estimate** — active weights streamed once plus per-row logits and hidden I/O — because real traffic depends on tiling, batching, expert reuse and caching; measured traffic comes from the profiler, not from this field.
 
 Each record also carries `brainlab.attention` (`16q/4kv/hd64` for the baseline) and `brainlab.experts` (`top2-of-8`). That is required, not decorative: `spec/experiments/brain2_moe_640m_h32.toml` (`32q/8kv/hd32`) produces the identical `1536` fused-QKV rows, identical stored/active/matmul parameter counts, identical KV width and identical forward FLOPs, so no tensor shape, parameter count or arithmetic cost in a golden can distinguish the two configurations. `tests/parity/test_golden_integrity.py` fails if a record's declared layout disagrees with the live spec, and `tests/test_attention_variants.py` pins the ambiguity itself.
+
+
+## Active Brain-2 725M generation addendum
+
+This addendum supersedes the historical 640M-specific tensor table above for the active generation. The prior `brainlab-moe-640m` specification remains archived and loadable; it is not compatible with the active 725M checkpoint shapes.
+
+Active configuration:
+- Residual width: 1,024; 16 layers.
+- Query heads: 48; KV heads: 12; head dimension: 32.
+- Query projection width: `q_dim = 48 * 32 = 1,536`; KV width: `kv_dim = 12 * 32 = 384`.
+- Fused QKV width: `q_dim + 2 * kv_dim = 2,304`.
+- Attention output projection shape: `[d_model, q_dim] = [1024, 1536]`.
+- Vocabulary size: 65,536 (IDs 0–65,535, compatible with uint16 storage).
+- Maximum context: 8,192 tokens.
+- Stored parameters: 725,779,456; active parameters/token: 329,417,728; linear matmul parameters: 262,275,072.
+
+The current generation's per-layer attention tensors are `attn_qkv.weight [2304, 1024]` and `attn_proj.weight [1024, 1536]`. Query rows precede the 384 key rows and 384 value rows. The 48 query heads are grouped in fours over the 12 KV heads.
+
+The model also adds a training-only router z-loss, `mean(logsumexp(router_logits)^2)`, weighted by `router_z_loss_coef` in addition to the existing load-balancing auxiliary loss. Older 640M metadata that lacks this field defaults it to zero. Neither auxiliary term is used during inference.
+
+The larger vocabulary requires a newly trained 65,536-entry tokenizer and regenerated data shards. The context capacity is 8,192, but the starter training sequence remains shorter until staged long-context training and an actual GPU memory fit test pass. No 8K quality or T4 fit result is implied by this configuration.

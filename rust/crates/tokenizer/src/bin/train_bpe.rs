@@ -1,5 +1,5 @@
 use anyhow::Result;
-use brainlab_tokenizer::{read_corpus_dir, train_bpe};
+use brainlab_tokenizer::{read_corpus_dir, train_bpe_with_control_tokens};
 use clap::Parser;
 use serde_json::json;
 use std::path::PathBuf;
@@ -17,6 +17,8 @@ struct Args {
     out: PathBuf,
     #[arg(long, default_value_t = 32768)]
     vocab_size: usize,
+    #[arg(long, default_value_t = false)]
+    control_tokens: bool,
     #[arg(long)]
     report: Option<PathBuf>,
 }
@@ -28,7 +30,7 @@ fn main() -> Result<()> {
         anyhow::bail!("no .txt files under {}", args.corpus.display());
     }
     let started = std::time::Instant::now();
-    let (vocab, stats) = train_bpe(&texts, args.vocab_size)?;
+    let (vocab, stats) = train_bpe_with_control_tokens(&texts, args.vocab_size, args.control_tokens)?;
     let seconds = started.elapsed().as_secs_f64();
     vocab.save_dir(&args.out)?;
     let roundtrip_ok = texts
@@ -42,6 +44,8 @@ fn main() -> Result<()> {
         "merges": stats.merges,
         "vocab_size": stats.vocab_size,
         "target_vocab": args.vocab_size,
+        "control_tokens": args.control_tokens,
+        "format_version": vocab.format_version(),
         "stopped_early": stats.stopped_early,
         "largest_pair_count": stats.largest_pair_count,
         "decode_roundtrip_ok": roundtrip_ok,

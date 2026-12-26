@@ -1,6 +1,6 @@
 # Brain-2 unified software-engineering and defensive-security architecture
 
-Status: unified system architecture with an open-weight capability track and a native research track. The active native model remains `brainlab-moe-640m` (637,699,072 stored / 241,337,344 active parameters per token); no pretrained Brain-2 checkpoint is implied by this document. The recommended first external base to feasibility-test is Qwen3.5-9B, subject to license/revision pinning and a real T4 QLoRA fit probe.
+Status: unified system architecture with an open-weight capability track and a native research track. The active native specification is `brainlab-moe-725m-h48-8k-64k` (725,779,456 stored / 329,417,728 active parameters per token). The 640M generation remains frozen for checkpoint compatibility; the new spec is not a trained checkpoint. The recommended first external base to feasibility-test is Qwen3.5-9B, subject to license/revision pinning and a real T4 QLoRA fit probe.
 
 ## 1. System architecture
 
@@ -53,7 +53,7 @@ Brain-1 continues independently as the compact baseline and code-specialist expe
 
 ### Parameter growth
 
-Do not change the active native 640M spec until the Colab fit probe and baseline evaluation are stable. An experimental 1.11B candidate is kept in `spec/experiments/brain2_moe_1p1b.toml` (1,109,781,760 parameters by the model tensor formula). It is a candidate architecture only. It is not active, pretrained, benchmarked, or expected to fit a 16GB T4. A bigger native parameter count is justified only if measured quality improves per unit compute.
+The previous 640M spec remains archived; the new active native spec is a separate 48-head / 8K / 64K generation. Run a GPU fit probe before training. An experimental 1.11B candidate is kept in `spec/experiments/brain2_moe_1p1b.toml` (1,109,781,760 parameters by the model tensor formula). It is a candidate architecture only. It is not active, pretrained, benchmarked, or expected to fit a 16GB T4. A bigger native parameter count is justified only if measured quality improves per unit compute.
 
 ### Partial training / weights
 
@@ -212,3 +212,8 @@ Keep training validation, development tuning, and final test sets source-disjoin
 - [NIST SP 800-218 SSDF](https://csrc.nist.gov/Pubs/sp/800/218/Final): secure software-development practices.
 - [NIST SSDF project and SP 800-218A generative-AI profile](https://csrc.nist.gov/Projects/ssdf).
 - [OWASP LLM03:2026 Excessive Agency](https://genai.owasp.org/llm2026/llm032026-excessive-agency/): constrain tool functionality, permissions and autonomy; treat direct and indirect prompt injection as runtime threats.
+
+
+## Active 48-head native generation
+
+See [brain2_48_head_8k_architecture.md](brain2_48_head_8k_architecture.md) for the 725,779,456-parameter 48-query-head / 12-KV-head, 8K-context, 64K-vocabulary design and reliability loss changes.

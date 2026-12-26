@@ -123,3 +123,18 @@ One merge per pass, leftmost first, re-scan after each merge. Minimum rank wins;
 - `NNNNNN.json` - `{"n_tokens", "seq_len", "dtype": "uint16le", "split", "source_files"}`.
 
 Sequences are packed back-to-back with a single `<eos>` (`32767`) between documents, no padding inside a sequence, no document split across a shard boundary unless it is longer than `seq_len`. Split into train/val by file, never by sequence, using `seed` from `spec/model_config.toml` to choose the val files - a document that appears in train and val inflates the eval number, and a 105M model will happily memorize it.
+
+
+## Brain-2 64K generation tokenizer
+
+The new 65,536-entry Brain-2 generation must be trained with the full format-version-2 special suffix (12 control tokens followed by `<pad>` and `<eos>`). The legacy `train-bpe` default remains format version 1 for archived compatibility. Train the new generation with:
+
+```bash
+cargo run --manifest-path rust/Cargo.toml --release -p brainlab-tokenizer --bin train-bpe -- \
+  --corpus /path/to/brain2-tokenizer-train-only-corpus \
+  --out data/tokenizer-64k \
+  --vocab-size 65536 \
+  --control-tokens
+```
+
+The `--control-tokens` option reserves all 14 v2 specials and adjusts the learned-merge budget accordingly. Verify the generated report has `vocab_size = 65536`, `format_version = 2`, and `decode_roundtrip_ok = true` before tokenizing the model's train/validation corpus. Do not reuse a 32K tokenizer, legacy v1 tokenizer, or already-packed 32K token shards for the 64K generation.

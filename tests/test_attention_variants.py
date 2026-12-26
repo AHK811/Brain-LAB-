@@ -9,6 +9,13 @@ from brainlab.spec.config import ModelSpec, load_model_spec, repo_root
 from brainlab.spec.workloads import get
 
 
+def frozen_baseline_spec() -> ModelSpec:
+    path = repo_root() / "spec" / "generations" / "brain2_moe_640m.toml"
+    spec = ModelSpec.from_dict(tomllib.loads(path.read_text(encoding="utf-8"))["model"])
+    spec.validate()
+    return spec
+
+
 def variant_spec() -> ModelSpec:
     path = repo_root() / "spec" / "experiments" / "brain2_moe_640m_h32.toml"
     spec = ModelSpec.from_dict(tomllib.loads(path.read_text(encoding="utf-8"))["model"])
@@ -17,7 +24,7 @@ def variant_spec() -> ModelSpec:
 
 
 def test_the_h32_experiment_is_indistinguishable_by_shape_counts_and_flops() -> None:
-    base, variant = load_model_spec(), variant_spec()
+    base, variant = frozen_baseline_spec(), variant_spec()
     assert base.qkv_out == variant.qkv_out == 1536
     assert base.param_count == variant.param_count == 637_699_072
     assert base.forward_matmul_param_count == variant.forward_matmul_param_count
@@ -28,14 +35,14 @@ def test_the_h32_experiment_is_indistinguishable_by_shape_counts_and_flops() -> 
 
 
 def test_only_the_head_layout_record_distinguishes_the_two() -> None:
-    base, variant = load_model_spec(), variant_spec()
+    base, variant = frozen_baseline_spec(), variant_spec()
     label = lambda spec: f"{spec.n_heads}q/{spec.n_kv_heads}kv/hd{spec.head_dim}"
     assert label(base) == "16q/4kv/hd64"
     assert label(variant) == "32q/8kv/hd32"
 
 
 def test_the_experiment_keeps_every_frozen_baseline_field(tmp_path: Path) -> None:
-    base, variant = load_model_spec(), variant_spec()
+    base, variant = frozen_baseline_spec(), variant_spec()
     for field in ("name", "d_model", "n_layers", "vocab_size", "context_len", "mlp_hidden",
                   "n_experts", "experts_per_token", "rms_norm_eps", "rope_theta", "dropout",
                   "tie_embeddings", "qkv_fused", "init_std", "residual_scale_layers",

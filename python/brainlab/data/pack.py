@@ -32,6 +32,8 @@ def pack_stream(docs: Sequence[Sequence[int]], cfg: PackConfig) -> np.ndarray:
     total = 0
     for doc in docs:
         arr = np.asarray(doc, dtype=np.int64)
+        if arr.size and (int(arr.min()) < 0 or int(arr.max()) > np.iinfo(TOKEN_DTYPE[cfg.dtype]).max):
+            raise ValueError(f"document token ids do not fit {cfg.dtype}")
         parts.append(arr)
         parts.append(np.asarray([cfg.eos_id], dtype=np.int64))
         total += arr.size + 1

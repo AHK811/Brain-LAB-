@@ -1,20 +1,21 @@
 [generation]
-active = "brain2_moe_640m"
+active = "brain2_moe_725m_h48_ctx8k_vocab64k"
 frozen = ["spec/generations/brain1_moe_105m.toml", "spec/generations/brain2_moe_640m.toml"]
 
 [model]
-name = "brainlab-moe-640m"
+name = "brainlab-moe-725m-h48-8k-64k"
 d_model = 1024
 n_layers = 16
-n_heads = 16
-n_kv_heads = 4
-head_dim = 64
-vocab_size = 32768
-context_len = 4096
+n_heads = 48
+n_kv_heads = 12
+head_dim = 32
+vocab_size = 65536
+context_len = 8192
 mlp_hidden = 1344
 n_experts = 8
 experts_per_token = 2
 router_aux_loss_coef = 0.01
+router_z_loss_coef = 0.001
 rms_norm_eps = 1e-6
 rope_theta = 10000.0
 dropout = 0.0
@@ -22,8 +23,8 @@ tie_embeddings = false
 qkv_fused = true
 init_std = 0.02
 residual_scale_layers = 16
-param_budget = 640000000
-param_tolerance = 0.02
+param_budget = 725779456
+param_tolerance = 0.001
 
 [precision]
 compute = "float16"
@@ -87,17 +88,17 @@ thought_weight = 2.0
 
 [tokenizer]
 type = "byte-level-bpe"
-vocab_size = 32768
+vocab_size = 65536
 byte_base_tokens = 256
 emit_unk = false
 max_word_bytes = 32
 pre_tokenizer = "whitespace-plus-punctuation-v1"
-dir = "data/tokenizer"
+dir = "data/tokenizer-64k"
 
 [data]
-root = "data"
-train_shards = "data/packed/train"
-val_shards = "data/packed/val"
+root = "data/brain2-725m-64k"
+train_shards = "data/brain2-725m-64k/packed/train"
+val_shards = "data/brain2-725m-64k/packed/val"
 token_dtype = "uint16"
 shard_tokens = 4194304
 val_ratio = 0.005

@@ -1,10 +1,10 @@
 # Brain-2 dense backbone scaling and computer-control architecture
 
-Status: target architecture and runtime expansion plan. These are **configuration targets, not trained weights or selected checkpoints**. The active 640M MoE model is unchanged.
+Status: target architecture and runtime expansion plan. These are **configuration targets, not trained weights or selected checkpoints**. The current active native generation is the 725.8M 48-query-head / 12-KV-head, 8K-context, 64K-vocabulary model; the earlier 640M MoE generation remains frozen for checkpoint compatibility.
 
 ## 1. Capacity decision
 
-The active native model uses a 1,024-wide, 16-layer decoder with 16 query heads, 4 KV heads, and an 8-expert top-2 MoE. Its measured/configured parameter formula reports 637,699,072 stored parameters and approximately 241,337,344 active parameters per token.
+The active native model uses a 1,024-wide, 16-layer decoder with 48 query heads, 12 KV heads, 32-dimensional heads and an 8-expert top-2 MoE. Its configured parameter formula reports 725,779,456 stored parameters and 329,417,728 active parameters per token. The previous 640M configuration remains archived.
 
 There is already a 32-query-head variant, but it keeps width at 1,024 and changes head dimension from 64 to 32. That changes attention partitioning; it does not double the model width or automatically make reasoning stronger.
 
@@ -23,7 +23,7 @@ Files:
 - `spec/experiments/brain2_dense_30b.toml`
 - `spec/experiments/brain2_dense_70b.toml`
 
-They are deliberately under `spec/experiments`; neither replaces `spec/model_config.toml`. The current model loader and checkpoint shapes remain unchanged until a separate scalable training/inference backend is ready.
+They are deliberately under `spec/experiments`; neither replaces `spec/model_config.toml`. The 30B/70B dense target specs remain experimental and inactive. They do not replace the active 725M generation.
 
 ## 3. Memory and training implications
 

@@ -26,6 +26,8 @@ pub struct ModelSpec {
     pub n_experts: usize,
     pub experts_per_token: usize,
     pub router_aux_loss_coef: f32,
+    #[serde(default)]
+    pub router_z_loss_coef: f32,
     pub rms_norm_eps: f32,
     pub rope_theta: f32,
     pub dropout: f32,
@@ -40,8 +42,12 @@ pub struct ModelSpec {
 pub const SPEC_VERSION: &str = "2";
 
 impl ModelSpec {
+    pub fn q_dim(&self) -> usize {
+        self.n_heads * self.head_dim
+    }
+
     pub fn qkv_out(&self) -> usize {
-        (self.n_heads + 2 * self.n_kv_heads) * self.head_dim
+        self.q_dim() + 2 * self.kv_width()
     }
 
     pub fn kv_width(&self) -> usize {
@@ -70,7 +76,7 @@ impl ModelSpec {
         };
         let per_layer = qkv
             .checked_mul(d)?
-            .checked_add(d.checked_mul(d)?)?
+            .checked_add(d.checked_mul(self.q_dim())?)?
             .checked_add(d.checked_mul(2)?)?
             .checked_add(experts)?
             .checked_add(router)?;
@@ -102,8 +108,8 @@ impl ModelSpec {
             "dimensions must be positive"
         );
         ensure!(
-            self.n_heads.checked_mul(self.head_dim) == Some(self.d_model),
-            "n_heads*head_dim must equal d_model"
+            self.q_dim() > 0,
+            "query projection width must be positive"
         );
         ensure!(
             self.n_heads.is_multiple_of(self.n_kv_heads),
@@ -120,6 +126,10 @@ impl ModelSpec {
         ensure!(
             self.router_aux_loss_coef.is_finite() && self.router_aux_loss_coef >= 0.0,
             "router_aux_loss_coef must be finite and nonnegative"
+        );
+        ensure!(
+            self.router_z_loss_coef.is_finite() && self.router_z_loss_coef >= 0.0,
+            "router_z_loss_coef must be finite and nonnegative"
         );
         ensure!(
             self.qkv_fused,
@@ -175,7 +185,7 @@ impl ModelSpec {
             let prefix = format!("layers.{layer}.");
             map.insert(prefix.clone() + "attn_norm.weight", vec![d]);
             map.insert(prefix.clone() + "attn_qkv.weight", vec![self.qkv_out(), d]);
-            map.insert(prefix.clone() + "attn_proj.weight", vec![d, d]);
+            map.insert(prefix.clone() + "attn_proj.weight", vec![d, self.q_dim()]);
             map.insert(prefix.clone() + "mlp_norm.weight", vec![d]);
             if self.n_experts > 1 {
                 map.insert(
@@ -404,6 +414,8 @@ impl<'w> Engine<'w> {
         spec.validate()?;
         let d = spec.d_model;
         let kv = spec.kv_width();
+        let q_dim = spec.q_dim();
+        let scratch_width = d.max(q_dim);
         let capacity = spec.context_len;
         Ok(Self {
             weights,
@@ -411,11 +423,11 @@ impl<'w> Engine<'w> {
             x: vec![0.0; capacity * d],
             rms: vec![0.0; capacity * d],
             qkv: vec![0.0; capacity * spec.qkv_out()],
-            q: vec![0.0; capacity * d],
+            q: vec![0.0; capacity * q_dim],
             k: vec![0.0; capacity * kv],
             v: vec![0.0; capacity * kv],
-            attention_out: vec![0.0; capacity * d],
-            mixed: vec![0.0; capacity * d],
+            attention_out: vec![0.0; capacity * scratch_width],
+            mixed: vec![0.0; capacity * scratch_width],
             hidden: vec![0.0; capacity * spec.mlp_hidden],
             activated: vec![0.0; capacity * spec.mlp_hidden],
             cache_k: vec![0.0; spec.n_layers * capacity * kv],
@@ -451,7 +463,7 @@ impl<'w> Engine<'w> {
     }
 
     fn split_qkv(&mut self, spec: &'w ModelSpec, seq: usize) {
-        let (heads, hd, d) = (spec.n_heads, spec.head_dim, spec.d_model);
+        let (heads, hd, q_dim) = (spec.n_heads, spec.head_dim, spec.q_dim());
         let kv = spec.kv_width();
         for position in 0..seq {
             let row = position * spec.qkv_out();
@@ -462,7 +474,7 @@ impl<'w> Engine<'w> {
             }
             for head in 0..spec.n_kv_heads {
                 let dst = head * seq * hd + position * hd;
-                let key = row + d + head * hd;
+                let key = row + q_dim + head * hd;
                 let value = key + kv;
                 self.k[dst..dst + hd].copy_from_slice(&self.qkv[key..key + hd]);
                 self.v[dst..dst + hd].copy_from_slice(&self.qkv[value..value + hd]);
@@ -788,7 +800,7 @@ impl<'w> Engine<'w> {
     fn run_layers_after_embedding(&mut self, seq: usize, store_cache: bool) -> Result<()> {
         let weights = self.weights;
         let spec = &weights.spec;
-        let (d, heads, hd) = (spec.d_model, spec.n_heads, spec.head_dim);
+        let (d, heads, hd, q_dim) = (spec.d_model, spec.n_heads, spec.head_dim, spec.q_dim());
         for layer in 0..spec.n_layers {
             let attn_norm = weights.layer_tensor(layer, "attn_norm.weight")?;
             let stamp = profile::start();
@@ -834,17 +846,17 @@ impl<'w> Engine<'w> {
             profile::record("attention_causal", stamp);
             let stamp = profile::start();
             let attention_out = std::mem::take(&mut self.attention_out);
-            rearrange(heads, hd, d, seq, &attention_out, &mut self.mixed);
+            rearrange(heads, hd, q_dim, seq, &attention_out, &mut self.mixed);
             self.attention_out = attention_out;
             profile::record("rearrange_heads", stamp);
             let proj = weights.layer_tensor(layer, "attn_proj.weight")?;
             let stamp = profile::start();
             linear_tiled(
-                &self.mixed[..seq * d],
+                &self.mixed[..seq * q_dim],
                 proj,
                 &mut self.rms[..seq * d],
                 seq,
-                d,
+                q_dim,
                 d,
                 None,
             )?;
@@ -943,11 +955,11 @@ impl<'w> Engine<'w> {
             profile::record("decode_attention_cache", stamp);
             let stamp = profile::start();
             let attention_out = std::mem::take(&mut self.attention_out);
-            rearrange(heads, hd, d, 1, &attention_out, &mut self.mixed);
+            rearrange(heads, hd, q_dim, 1, &attention_out, &mut self.mixed);
             self.attention_out = attention_out;
             profile::record("decode_rearrange", stamp);
             let proj = weights.layer_tensor(layer, "attn_proj.weight")?;
-            linear_tiled(&self.mixed[..d], proj, &mut self.rms[..d], 1, d, d, None)?;
+            linear_tiled(&self.mixed[..q_dim], proj, &mut self.rms[..d], 1, q_dim, d, None)?;
             for index in 0..d {
                 self.x[index] += self.rms[index];
             }
