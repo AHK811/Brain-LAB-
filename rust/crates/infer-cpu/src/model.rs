@@ -893,7 +893,7 @@ impl<'w> Engine<'w> {
     pub fn decode(&mut self, token: u32, logits_row: &mut [f32]) -> Result<()> {
         let weights = self.weights;
         let spec = &weights.spec;
-        let (d, heads, hd) = (spec.d_model, spec.n_heads, spec.head_dim);
+        let (d, heads, hd, q_dim) = (spec.d_model, spec.n_heads, spec.head_dim, spec.q_dim());
         ensure!(
             self.kv_len < spec.context_len,
             "kv cache full at {}",
