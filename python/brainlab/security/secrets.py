@@ -7,6 +7,8 @@ from collections.abc import Iterable
 _PATTERNS = tuple(re.compile(pattern) for pattern in (
     # PEM private-key blocks, including the body.
     r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----",
+    # Detect exposed PEM headers even when a truncated file omits the footer.
+    r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----",
     r"\bAKIA[0-9A-Z]{16}\b",
     r"\b(?:gh[pousr]_[A-Za-z0-9_]{30,}|github_pat_[A-Za-z0-9_]{30,})\b",
     r"\bAIza[0-9A-Za-z_-]{30,}\b",
