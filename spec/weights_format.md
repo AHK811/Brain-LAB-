@@ -1,6 +1,6 @@
 # Weights format
 
-`brainlab-moe-640m` ships as one single-file [safetensors](https://huggingface.co/docs/safetensors) checkpoint. Every backend in this repo loads the same file. Nothing else is a source of weights.
+Brain-2 generations use one single-file [safetensors](https://huggingface.co/docs/safetensors) checkpoint. Every backend in this repo loads the same file. The historical 640M tensor table below is retained for checkpoint compatibility; the active 725M tensor layout is specified in the addendum at the end of this document.
 
 `brainlab.spec_version` is `"2"`. A version-1 file is not a version-2 file: the qkv row count, the head layout, the existence of `lm_head.weight` and the expert naming all changed, so a loader rejects the version rather than guessing.
 
